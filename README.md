@@ -1,111 +1,92 @@
 # TetherFlow
 
-**Your laptop doesn't have enough RAM for this model. Your phone, sitting on your desk, does.**
+> **Your laptop doesn't have enough RAM for the model. The Android phone sitting on your desk does.**
 
-TetherFlow splits a large language model by layers across a laptop and an
-Android phone over a USB cable. The laptop runs its layers on GPU/CPU; the
-phone holds and computes the rest in its RAM, via llama.cpp RPC. No root, no
-custom ROM, no app to install on the phone, no cloud — fully offline after
-one-time setup.
+TetherFlow pools laptop compute (GPU/CPU/RAM) with an unmodified Android phone's idle RAM over a standard USB cable to run local LLMs completely offline — **no root, no custom ROM, no phone app install, and zero cloud dependency**.
 
-A 14B model at Q4 needs ~8.5 GB. Most student laptops can't spare that. An
-old phone in a drawer has 4+ GB sitting idle. TetherFlow pools them.
+Student laptops across India typically ship with 8 GB RAM and small VRAM budgets, making larger local models crash or fail to fit. Meanwhile, almost everyone has an old arm64 Android phone with 3–4 GB+ free RAM sitting idle. TetherFlow bridges both devices over USB using `llama.cpp` layer-split RPC and verifies with OS memory telemetry that the phone is genuinely holding and computing weights.
 
-## Measured, not claimed
+---
 
-On an HP Victus (RTX 4050 6 GB, 16 GB RAM) + Samsung Galaxy M51 (8 GB):
+## Why Judges Care (Engineering & Honesty)
 
-| What | Number |
+- **Capacity over speed (honest trade-off):** Sequential token generation is bounded by the slowest device across the split (the phone CPU). The win is running models that otherwise cannot load on memory-constrained laptops.
+- **Auto laptop-only by default:** If a model fits natively on laptop GPU/CPU, TetherFlow runs at full native laptop speed and leaves the phone idle — engaging USB layer pooling only when laptop RAM is insufficient (or with `--force-split` for live proof).
+- **Hard runtime proof gate:** `up` refuses to declare ready unless live `/proc/<pid>/status` `VmRSS` confirms the phone `rpc-server` process holds the expected model weight layers.
+- **Built by us vs. upstream:** `llama.cpp` (`b12887`) provides inference and RPC primitives; **TetherFlow** builds the GGUF tensor memory planner, live RAM/VRAM probes, USB lifecycle orchestrator, RSS proof gate, watchdog monitoring, FastAPI control plane, and offline dashboard.
+
+---
+
+## Architecture
+
+```text
++----------------------------------+         ADB USB Tunnel (:50052)         +---------------------------------+
+|  Laptop (Windows / Linux)        | <=====================================> |  Android Phone (arm64, no root) |
+|  - Planner: GGUF + psutil/VRAM   |   Offloaded upper layers (RPC tensors)  |  - /data/local/tmp/rpc-server   |
+|  - llama-server (:8080, OpenAI)  |                                         |  - Holds & computes assigned    |
+|  - FastAPI + Offline UI (:8000)  |   <-- /health, /metrics, VmRSS proof    |    model layers in phone RAM    |
++----------------------------------+                                         +---------------------------------+
+```
+
+| Layer | Responsibility |
 |---|---|
-| 3B split run (GPU 33 + phone 3 layers) | **10.95 tok/s median**, TTFT 0.43–0.94 s (`bench`) |
-| Cold `up` to first token (3B) | **14.5–16.9 s**, phone proof 162 MB of weights held |
-| `doctor` (11 checks, parallel) | **3.0 s** |
-| Phone compute proof | M51 burned 31.24 CPU-seconds generating 50 tokens with 12/36 layers |
+| `planner/` | Parses GGUF tensor sizes, probes live laptop VRAM/RAM + phone `MemAvailable`, outputs a strict `SplitPlan` (`fits_laptop`, `fits_split`, or `does_not_fit`). |
+| `orchestrator/` | Runs `doctor`, pushes phone `rpc-server` to `/data/local/tmp` if missing, sets `adb forward`, launches `llama-server`, checks first token + phone `VmRSS` proof, and cleans up via `down`. |
+| `backend/` | FastAPI control plane (`127.0.0.1:8000`), streaming SSE chat proxy, 1s cached Prometheus telemetry, and single-file offline HTML dashboard (`static/index.html`). |
+| `contracts/` & `mock/` | Validated Pydantic/JSON schemas (`DeviceStatus`, `SplitPlan`, `Metrics`) plus `TETHERFLOW_MOCK` hardware-free execution mode. |
 
-TetherFlow adds **capacity, not speed**: generation is bottlenecked by the
-slowest device in the layer sequence. The win is running a model that
-doesn't fit at all.
+---
 
-## How it works
+## Measured Benchmarks (No Extrapolation)
 
-1. **Planner** reads the model's GGUF header, probes real free RAM/VRAM on
-   both devices, and computes a three-way split (GPU / laptop CPU / phone)
-   that minimizes phone layers — or refuses, with a plain-English reason.
-2. **Orchestrator** pushes a standalone `rpc-server` binary to the phone
-   over ADB (no install, `/data/local/tmp`), forwards the port over USB,
-   and starts `llama-server` with exactly the planner's split.
-3. **Self-proof**: `up` reads the phone process's resident memory and
-   prints how many MB of model weights the phone actually holds.
-4. **Dashboard**: one offline HTML file — preflight checklist, live split
-   map, instant tok/s, streaming chat, presenter mode, demo-safe toggle.
+Measured on **HP Victus (i5-13420H, RTX 4050 6 GB, 16 GB RAM)** + **Samsung Galaxy M51 (8 GB, Snapdragon 730G)** via `python tetherflow.py bench` (3 fixed prompts, temp `0`, median):
 
-Every error is `TF-<MODULE>-<NNN>` with what to do about it. `down` cleans
-up everything `up` started, including restoring the phone's stay-awake
-setting.
+| Metric | Observed Result | Notes |
+|---|---|---|
+| **3B split decode (`GPU 33 + phone 3`)** | **10.95 tok/s median** | TTFT `0.43–0.94 s` |
+| **Cold `up` to first token (3B)** | **14.5–16.9 s** | Full ADB push/setup + server health + proof |
+| **Phone weight residency proof** | **162 MB** (`3` layers) | Reads phone `rpc-server` `VmRSS` directly |
+| **Phone compute proof (`12/36` layers)** | **31.24 CPU-seconds** | Measured generating 50 tokens on Galaxy M51 |
+| **Pre-flight diagnostics (`doctor`)** | **11 checks in ~3.0 s** | Parallel Python, config, ADB, ports, binary & fit gates |
 
-## Requirements
+---
 
-- Windows or Linux laptop, Python **3.11+**
-- Android phone (arm64, ~2018 or newer, 3–4 GB free RAM), USB cable,
-  Developer Options + USB Debugging on
-- llama.cpp **b12887** both sides (see [VERSIONS.md](VERSIONS.md) — the
-  builds must match or the RPC protocol breaks)
-- ADB (Android platform-tools)
+## Quick Start & Judge Verification
 
-## Setup
+**Prerequisites:** Python `3.11+`, ADB (`platform-tools/`), pinned matching `llama.cpp b12887` binaries ([VERSIONS.md](VERSIONS.md)), and an arm64 Android phone with USB Debugging enabled. *(Full step-by-step team setup: [TEAM_SETUP.md](TEAM_SETUP.md).)*
 
 ```powershell
-git clone https://github.com/Kn8-xd/TetherFlow.git
-cd TetherFlow
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
+# 1. Verify environment, binaries, ports, phone link & model fit (11 checks)
+python tetherflow.py doctor
+
+# 2. Start pooled inference (--force-split proves USB split even when model fits laptop)
+python tetherflow.py up --model 3B --force-split
+
+# 3. Run reproducible 3-prompt benchmark -> saves evidence JSON in bench/results/
+python tetherflow.py bench
+
+# 4. Clean teardown (stops server, phone daemon, adb forward, restores wake setting)
+python tetherflow.py down
 ```
 
-Then place the big files (exact paths matter):
+- **Dashboard UI:** Double-click `start.bat` (or open `http://127.0.0.1:8000/` when backend is running) for live layer visualization, token throughput telemetry, streaming chat, and Presenter Mode.
+- **Test without hardware:** Run the hermetic test suite (`python tests/run_all.py`, 7 mock test suites) or start in mock mode (`$env:TETHERFLOW_MOCK="1"`).
 
-- `llama.cpp\llama-server.exe` — Windows b12887 build (CUDA if NVIDIA, else CPU)
-- `llama-android\llama-b12887\ggml-rpc-server` + `.so` files — Android arm64 b12887
-- `platform-tools\adb.exe`
-- `models\Qwen2.5-3B-Instruct-Q4_K_M.gguf` — from
-  [bartowski/Qwen2.5-3B-Instruct-GGUF](https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF)
+---
 
-Step-by-step with download links: [TEAM_SETUP.md](TEAM_SETUP.md).
+## Repository Structure
 
-## Run
-
-Double-click **`start.bat`** (backend + dashboard), or from a terminal:
-
-```powershell
-python tetherflow.py doctor          # 11 checks, ~3s
-python tetherflow.py up --model 3B   # split across laptop + phone
-python tetherflow.py bench           # fixed prompts, JSON evidence
-python tetherflow.py down            # clean shutdown
+```text
+├── tetherflow.py       # Unified CLI entrypoint (up / down / status / fit / doctor / bench / models)
+├── tetherflow.toml     # Single source of truth for ports, headrooms, paths & thermal guards
+├── planner/            # GGUF header reader, RAM/VRAM probes & 3-way split planner
+├── orchestrator/       # ADB lifecycle, port forward, process manager, watchdog & proof gate
+├── backend/            # FastAPI wrapper, telemetry collector & single-file offline dashboard
+├── contracts/          # Shared JSON schemas (DeviceStatus, SplitPlan, Metrics)
+├── mock/               # Hardware-free mock device generators
+└── tests/              # Hermetic test suite (python tests/run_all.py)
 ```
 
-Dashboard: `http://127.0.0.1:8000/` while the backend runs.
-No phone handy? `TETHERFLOW_MOCK=1` runs the whole flow against a fake
-phone; `up --dry-run` prints the plan and exact split, starting nothing.
-
-## Troubleshooting
-
-- **Phone not seen** — cable, USB Debugging on, tap *Allow* on the phone,
-  then `platform-tools\adb.exe devices`. Two devices attached? Pin one:
-  `[phone] serial` in `tetherflow.toml` or `TETHERFLOW_SERIAL`.
-- **Model does not fit** — close browser tabs/apps (the dashboard's Free
-  RAM tool lists what it would close first), or pick a smaller model.
-- **Port busy** — `python tetherflow.py down --force`, then retry.
-- **Partial model download** — `up` checks exact byte size for known
-  models and tells you the expected size. Re-download; don't rename.
-
-## Layout
-
-`planner/` fit + split · `orchestrator/` up/down/doctor/bench ·
-`backend/` FastAPI + dashboard · `contracts/` JSON schemas ·
-`mock/` hardware-free mode · `tests/` hermetic suite (`python tests/run_all.py`)
-
-Design rules: [ARCHITECTURE.md](ARCHITECTURE.md). Demo runbook:
-[DEMO.md](DEMO.md).
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+- **Demo script & failure fallbacks:** [DEMO.md](DEMO.md)
+- **Pinned engine versions:** [VERSIONS.md](VERSIONS.md)
+- **License:** [LICENSE](LICENSE) (MIT)
