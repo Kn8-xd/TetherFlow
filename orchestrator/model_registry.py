@@ -8,6 +8,8 @@ library on D:\\ or an external drive just works — no copying 8 GB
 files into the repo.
 """
 import json
+import os
+import threading
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -35,7 +37,8 @@ def load_dirs():
 
 
 def save_dirs(dirs):
-    tmp = REGISTRY_FILE.with_name(REGISTRY_FILE.name + ".tmp")
+    tmp = REGISTRY_FILE.with_name(
+        REGISTRY_FILE.name + "." + str(os.getpid()) + "." + str(threading.get_ident()) + ".tmp")
     tmp.write_text(json.dumps({"dirs": [str(d) for d in dirs]}, indent=2),
                    encoding="utf-8")
     tmp.replace(REGISTRY_FILE)
@@ -55,8 +58,13 @@ def add_dir(folder):
 
 
 def remove_dir(folder):
-    p = str(Path(str(folder)).expanduser())
-    raw = [d for d in _raw_dirs() if str(d) != p]
+    raw_p = Path(str(folder)).expanduser()
+    targets = {os.path.normcase(str(raw_p))}
+    try:
+        targets.add(os.path.normcase(str(raw_p.resolve())))
+    except OSError:
+        pass
+    raw = [d for d in _raw_dirs() if os.path.normcase(str(d)) not in targets]
     save_dirs(raw)
     return load_dirs()
 

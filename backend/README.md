@@ -26,16 +26,17 @@ Binds `127.0.0.1` only (never `0.0.0.0`). The dashboard (single-file
 | GET | `/api/status` | Stack state + current/last start job (`job` field). |
 | GET | `/api/devices` | Laptop + phone `DeviceStatus` list (mock: 2 fake devices). |
 | GET | `/api/fit?model=3B&ctx=2048` | `SplitPlan` for a model (query params). |
-| POST | `/api/start` | Start the stack in the background. Returns `202` + `job_id` at once; poll `/api/status` for `ready`/`failed`. Body `{"model", "cpu_only", "tensor_split"}`. Second start while one runs, or while already up, is `409 TF-API-002`. |
+| POST | `/api/start` | Start the stack in the background. Returns `202` + `job_id` at once; poll `/api/status` for `ready`/`failed`. Body `{"model", "cpu_only", "force_split", "spec", "tensor_split"}`. Second start while one runs, or while already up, is `409 TF-API-002`. |
 | POST | `/api/stop` | Stop the stack (`do_down`). Returns `{"status": "down", ...}`. |
-| GET | `/api/doctor` | The 11 doctor checks, run in parallel (`passed`/`failed`/`warned`/`total`), 10s cache. |
+| GET | `/api/doctor` | The 12 doctor checks, run in parallel (`passed`/`failed`/`warned`/`total`), 25s cache. |
 | GET | `/api/models` | GGUF files in `models/` with size + fit verdict. |
 | GET | `/api/preflight?model=3B` | Status + devices + fit + doctor in one call (cached). |
 | GET | `/api/runs` | Recent run history from `logs/*/run.json`. |
 | POST | `/api/reset` | Force-stop best-effort, clear job + caches. |
 | GET | `/api/metrics` | Cached `Metrics` (1s cache, never hits llama-server more than once/sec). Note: `mode` is only meaningful when `status == "running"` — a stopped stack reports `laptop_only` with `status: "down"`, which means nothing. |
 | POST | `/api/chat` | Chat proxy to llama-server `/v1/chat/completions`. Body `{"message" or "messages": [...], "max_tokens", "temperature"}`. Returns `{"reply", "tokens", "elapsed_ms"}`. Stack down is `503 TF-API-001`. |
-| POST | `/api/chat/stream` | Streaming chat (P2-1, SSE). Same body as `/api/chat`. Tokens arrive as `data: {"token": ...}` lines, then a final `data: {"done": true, "tokens": N, "elapsed_ms": M}` line. A mid-stream error arrives as `data: {"error": {...}}`. The dashboard uses this; `/api/chat` stays for simple clients. |
+| POST | `/api/chat/stream` | Streaming chat (P2-1, SSE). Same body as `/api/chat`. Tokens arrive as `data: {"token": ...}` lines, then a final `data: {"done": true, "tokens": N, "elapsed_ms": M, "ttft_ms": T}` line (with `draft_n`/`draft_n_accepted` when spec is active). A mid-stream error arrives as `data: {"error": {...}}`. |
+| POST | `/api/chat/stop` | Aborts the active `llama-server` stream socket so Stop frees generation immediately. |
 | POST | `/api/free-ram` | List (dry-run) or close allowlisted apps. Body `{"dry_run": true}` (default). Same allowlist as `free_ram.ps1`. |
 
 ## Errors
@@ -66,9 +67,9 @@ and no state file is written.
 ## Files
 
 - `app.py` — routes, thin. Each endpoint is a few lines.
-- `telemetry.py` — metrics fetch/parse (llama-server `/metrics`, `/health`, `/props`) + 1s cache + pause/resume for benchmarks.
-- `jobs.py` — background start job (one at a time, plain thread + lock).
-- `chat.py` — chat proxy to `/v1/chat/completions` (stdlib urllib).
+- `telemetry.py` — metrics fetch/parse (llama-server `/metrics`, `/health`, `/props`) + 1s cache.
+- `jobs.py` — background start/stop/reset serialization (plain thread + lifecycle lock).
+- `chat.py` — chat proxy to `/v1/chat/completions` (`httpx` keep-alive pool + abort support).
 - `ram.py` — free-RAM helper (psutil allowlist, dry-run default).
 
 ## Test

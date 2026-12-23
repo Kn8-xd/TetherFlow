@@ -19,12 +19,12 @@ gpu_headroom_gb = 1.0
 
 [ports]
 llama_server = 8080
-rpc_server = 50052
+rpc_server = 18080
 backend = 8000
 
 [paths]
 models_dir = "models"
-android_bin_dir = "android/bin"
+android_bin_dir = "llama-android/llama-b12887"
 
 [transport]
 adb_path = "platform-tools/adb.exe"
@@ -32,11 +32,33 @@ adb_path = "platform-tools/adb.exe"
 [phone]
 rpc_binary_name = "rpc-server"
 remote_path = "/data/local/tmp/rpc-server"
+# How the phone serves RPC: "auto" = shell rpc-server first, companion
+# agent app as fallback on phones that block shell bind (OxygenOS /
+# Motorola class). "shell" / "agent" force one path (demo determinism).
+# `up --phone-transport` overrides this for a single run.
+transport = "auto"
 # Optional: pin one phone by serial when several devices are attached.
 # Empty = first device. TETHERFLOW_SERIAL env overrides this.
 serial = ""
 # Keep the phone screen on while plugged in during a run (stops the
 # rpc-server idle-death). Prior setting is restored on `down`.
 wake_lock = true
+# Cache phone layer buffers on /data/local/tmp/.tf-rpc-cache (-c + LLAMA_CACHE)
+# when >= 2 GB storage is free. Phone RAM proof (VmRSS) stays unchanged while
+# repeat starts and watchdog recoveries skip ~28s of USB weight re-upload.
+rpc_cache = true
 temp_warn_c = 45
 temp_max_c = 50
+
+[spec]
+# Speculative decoding ("guessing model"): a small draft model on the
+# laptop GPU guesses tokens, the big model verifies them in one pass.
+# Default OFF; `up --spec` / dashboard toggle turns it on per run.
+# Draft is pinned to the laptop GPU (-devd CUDA0 -ngld 99) so it can
+# never split onto the phone; phone proof must stay unchanged.
+enabled = false
+draft_model = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+n_max = 2
+p_min = 0.0
+reserve_vram_gb = 0.0
+device = "CUDA0"

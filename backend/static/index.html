@@ -102,10 +102,6 @@
     animation:wordIn .7s var(--ease) forwards}
   @keyframes wordIn{to{opacity:1; transform:none; filter:none}}
   .controls{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:34px}
-  .seg button{position:relative; z-index:1; border:0; background:transparent; padding:10px 22px;
-    font-family:var(--mono); font-size:13px; font-weight:800; letter-spacing:.08em;
-    color:var(--ink2); transition:color .2s}
-  .seg button.on{color:var(--accent-ink)}
   .model-pick{display:flex; gap:0}
   .model-select{appearance:none; -webkit-appearance:none; background:var(--surface);
     border:1px solid var(--line); color:var(--ink); font-family:var(--mono);
@@ -387,7 +383,6 @@
     .nodes{grid-template-columns:1fr 1fr; gap:10px}
     .node .name{font-size:14.5px}
     .icon-btn .lbl{display:none}
-    .seg button{padding:10px 15px}
     .hero-bar,.hero-inner,.scroll-cue{padding-left:14px; padding-right:14px}
   }
   @media (prefers-reduced-motion:reduce){
@@ -396,9 +391,6 @@
     .word{opacity:1; transform:none; filter:none}
   }
   /* Batch D hardening */
-  .fit-dot{display:inline-block;width:7px;height:7px;margin-left:7px;vertical-align:2px;background:var(--ink3);border-radius:0}
-  .fit-dot.ok{background:var(--lime,#A3E635)}
-  .fit-dot.bad{background:var(--red,#FF4D00)}
   .stale-banner{position:fixed;top:0;left:0;right:0;z-index:90;padding:9px 16px;text-align:center;
     background:#3a1408;color:#ffb59d;font-family:var(--mono);font-size:12.5px;letter-spacing:.04em}
   body.stale .wrap,body.stale .hero{opacity:.72}
@@ -441,6 +433,7 @@
           </select>
           <button class="btn add-folder" id="btnAddFolder" type="button" title="Add a folder of .gguf models from anywhere on disk">+ Folder</button>
           <button class="btn add-folder" id="btnForceSplit" type="button" aria-pressed="false" title="Force phone layers even when the model fits the laptop (demo proof). Off = laptop-only at native speed when it fits.">Force split</button>
+          <button class="btn add-folder" id="btnSpec" type="button" aria-pressed="false" title="Speculative decoding: 0.5B draft model on the laptop GPU guesses tokens, the big model verifies. Needs the draft .gguf in models/.">Guess model</button>
         </div>
         <button class="btn primary" id="btnStart" type="button">Start</button>
         <button class="btn" id="btnStop" type="button">Stop</button>
@@ -640,12 +633,14 @@
   let generating = false;
   let layerSegs = [], pLayerSegs = [], sweepTimer = null, sweepIdx = 0;
   let ramCloseArmed = false;
-  let pf = { backend: null, phone: null, fit: null, doctor: null };
-  let lastDevices = [], lastMetrics = null;
+  let pf = { backend: null, fit: null, doctor: null };
+  let lastDevices = [];
   let displayedTps = 0, targetTps = 0, tpsTween = null;
   let DEMO_SAFE = false;
   let forceSplit = false;
   try { forceSplit = localStorage.getItem("tf-force-split") === "1"; } catch (_) {}
+  let specOn = false;
+  try { specOn = localStorage.getItem("tf-spec") === "1"; } catch (_) {}
   let chatHistory = [], chatAbort = null;
   const _inflight = {};
   function guarded(name, fn){
@@ -880,11 +875,13 @@
   function pfItems(){
     const phone = lastDevices.find((d) => d.type === "phone");
     const items = [];
+    const originHost = window.location.host || "127.0.0.1:8000";
+    const originPort = window.location.port || "8000";
     items.push({
       state: pf.backend === null ? "warn" : pf.backend ? "pass" : "fail",
       what: "Backend reachable",
-      detail: pf.backend ? "Dashboard is talking to the TetherFlow backend." : "Cannot reach the backend on 127.0.0.1:8000.",
-      fix: pf.backend ? "" : "Start it: python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000",
+      detail: pf.backend ? "Dashboard is talking to the TetherFlow backend." : "Cannot reach the backend on " + originHost + ".",
+      fix: pf.backend ? "" : "Start it: python -m uvicorn backend.app:app --host 127.0.0.1 --port " + originPort,
       val: pf.backend ? "ok" : "—",
     });
     const phoneOn = phone && phone.connection === "connected";
@@ -901,21 +898,23 @@
       state: !fit ? "warn" : fit.fit === "does_not_fit" ? "fail" : "pass",
       what: selectedModel + " model fits",
       detail: !fit ? "Checking…" : fit.fit === "fits_split" ? "Fits split across phone + laptop. " + (fit.reason || "")
-        : fit.fit === "fits_laptop" ? "Fits on the laptop; phone still takes a share so the run crosses USB."
+        : fit.fit === "fits_laptop" ? (forceSplit ? "Fits on the laptop; Force split on — phone takes a few layers across USB." : "Fits on the laptop (runs laptop-only at native speed; Force split off).")
         : (fit.reason || "Does not fit the available RAM."),
       fix: fit && fit.fit === "does_not_fit" ? "Free RAM below, or pick a smaller model." : "",
       val: fit && fit.total_layers ? fit.total_layers + " layers" : "—",
     });
     const doc = pf.doctor;
-    const firstBad = doc && doc.checks ? doc.checks.find((c) => c.status !== "PASS") : null;
+    const firstWarn = doc && doc.checks ? doc.checks.find((c) => c.status === "WARN") : null;
+    const firstBad = doc && doc.checks ? doc.checks.find((c) => c.status === "FAIL") : null;
+    const docOk = doc && doc.failed === 0;
     items.push({
-      state: !doc ? "warn" : doc.passed === doc.total ? "pass" : "fail",
+      state: !doc ? "warn" : docOk ? "pass" : "fail",
       what: "Health checks",
-      detail: !doc ? "Running the 11 checks…" : doc.passed === doc.total
-        ? "All " + doc.total + " checks pass — binaries, ports, GPU, state."
+      detail: !doc ? "Running the 12 checks…" : docOk
+        ? (doc.warned ? doc.passed + " pass, " + doc.warned + " advisory" + (firstWarn ? " (" + firstWarn.name + ": " + firstWarn.detail + ")" : "") + "." : "All " + doc.total + " checks pass — binaries, ports, GPU, state.")
         : firstBad ? firstBad.name + ": " + (firstBad.detail || "failed") : "Some checks failed.",
-      fix: doc && doc.passed !== doc.total ? "Open Check health below for the full list." : "",
-      val: doc ? doc.passed + "/" + doc.total : "—",
+      fix: doc && !docOk ? "Open Check health below for the full list." : "",
+      val: doc ? (docOk ? (doc.passed + doc.warned) + "/" + doc.total : doc.passed + "/" + doc.total) : "—",
     });
     return items;
   }
@@ -1088,7 +1087,6 @@
   async function refreshMetrics(){
     try {
       const m = await api("/api/metrics");
-      lastMetrics = m;
       const running = m.status === "running";
       $("modeHint").textContent = running
         ? (m.mode === "split" ? "split across USB" : m.mode === "mock" ? "mock mode" : "laptop only")
@@ -1187,7 +1185,7 @@
     }, 1000);
     const finish = () => { if (startTimer){ clearInterval(startTimer); startTimer = null; } };
     try {
-      await api("/api/start", { method: "POST", body: JSON.stringify({ model: model, force_split: forceSplit }) });
+      await api("/api/start", { method: "POST", body: JSON.stringify({ model: model, force_split: forceSplit, spec: specOn }) });
       for (let i = 0; i < 300; i++){
         await new Promise((r) => setTimeout(r, 1000));
         const st = await refreshStatus();
@@ -1196,7 +1194,7 @@
           finish();
           const name = job.result && job.result.model ? job.result.model : model;
           log("<b>Ready.</b> " + esc(name) + " is up in " + Math.floor((Date.now() - t0) / 1000) + "s. Chat away.", "ok");
-          refreshMetrics(); refreshDevices(); refreshDoctor();
+          refreshStatus(); refreshMetrics(); refreshDevices(); refreshDoctor();
           return;
         }
         if (job && job.status === "failed"){
@@ -1290,6 +1288,7 @@
       if (!res.ok){
         let msg = "HTTP " + res.status;
         try { const e = await res.json(); msg = (e && e.message) ? e.message : msg; } catch (_) {}
+        chatHistory.pop();
         body.classList.remove("caret");
         body.textContent = "Could not chat: " + msg;
         log("Chat failed: " + esc(msg), "err");
@@ -1297,8 +1296,33 @@
       }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
-      let buf = "", tokens = 0, elapsed = 0, firstAt = null;
+      let buf = "", tokens = 0, elapsed = 0, firstAt = null, draftAcc = null, draftTot = null;
       const sentAt = Date.now();
+      const consumeSse = (part) => {
+        for (const line of part.split("\n")){
+          if (!line.startsWith("data:")) continue;
+          let ev;
+          try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
+          if (ev.error){
+            chatHistory.pop();
+            body.classList.remove("caret");
+            body.textContent = "Could not chat: " + (ev.error.message || "error");
+            logError(ev.error);
+            return false;
+          }
+          if (ev.token){
+            if (firstAt === null) firstAt = Date.now();
+            body.textContent += ev.token;
+            $("pLast").textContent = body.textContent;
+            chatLog.scrollTop = chatLog.scrollHeight;
+          }
+          if (ev.done){
+            tokens = ev.tokens || 0; elapsed = ev.elapsed_ms || 0;
+            if (ev.draft_n != null){ draftAcc = ev.draft_n_accepted || 0; draftTot = ev.draft_n; }
+          }
+        }
+        return true;
+      };
       while (true){
         const chunk = await reader.read();
         if (chunk.done) break;
@@ -1307,34 +1331,19 @@
         while ((idx = buf.indexOf("\n\n")) !== -1){
           const part = buf.slice(0, idx);
           buf = buf.slice(idx + 2);
-          for (const line of part.split("\n")){
-            if (!line.startsWith("data:")) continue;
-            let ev;
-            try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
-            if (ev.error){
-              body.classList.remove("caret");
-              body.textContent = "Could not chat: " + (ev.error.message || "error");
-              logError(ev.error);
-              return;
-            }
-            if (ev.token){
-              if (firstAt === null) firstAt = Date.now();
-              body.textContent += ev.token;
-              $("pLast").textContent = body.textContent;
-              chatLog.scrollTop = chatLog.scrollHeight;
-            }
-            if (ev.done){ tokens = ev.tokens || 0; elapsed = ev.elapsed_ms || 0; }
-          }
+          if (!consumeSse(part)) return;
         }
       }
+      if (buf.trim() && !consumeSse(buf)) return;
       body.classList.remove("caret");
       if (body.textContent) chatHistory.push({ role: "assistant", content: body.textContent });
       if (tokens || elapsed){
         const meta = document.createElement("div");
         meta.className = "meta";
         const ttft = firstAt ? " · first token " + ((firstAt - sentAt) / 1000).toFixed(1) + "s" : "";
+        const draftTxt = (draftTot > 0) ? " · " + draftAcc + "/" + draftTot + " draft" : "";
         meta.textContent = tokens + " tokens · " + (elapsed / 1000).toFixed(1) + "s" + ttft +
-          " · creativity " + Number(tempRange.value).toFixed(2);
+          draftTxt + " · creativity " + Number(tempRange.value).toFixed(2);
         body.appendChild(meta);
         chatLog.scrollTop = chatLog.scrollHeight;
       }
@@ -1346,6 +1355,7 @@
         if (body.textContent.trim()) chatHistory.push({ role: "assistant", content: body.textContent });
         log("Generation stopped.", "act");
       } else {
+        chatHistory.pop();
         body.textContent = "Could not chat: " + (e && e.message ? e.message : String(e));
         logError(e);
       }
@@ -1363,7 +1373,10 @@
     doChat(text).then(() => chatInput.focus());
   }
   $("btnSend").addEventListener("click", sendFromMain);
-  $("btnStopGen").addEventListener("click", () => { if (chatAbort) chatAbort.abort(); });
+  $("btnStopGen").addEventListener("click", () => {
+    fetch("/api/chat/stop", { method: "POST" }).catch(() => {});
+    if (chatAbort) chatAbort.abort();
+  });
   chatInput.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) sendFromMain(); });
   $("presets").addEventListener("click", (e) => {
     const chip = e.target.closest("button[data-prompt]");
@@ -1373,20 +1386,23 @@
   /* ---------- tools ---------- */
   async function doDoctor(){
     const out = $("toolOut");
-    out.innerHTML = '<span class="quiet small">Running the 11 checks…</span>';
+    out.innerHTML = '<span class="quiet small">Running the 12 checks…</span>';
     try {
       const d = await api("/api/doctor");
       pf.doctor = d; renderPreflight();
-      const allOk = d.passed === d.total;
-      let html = '<div class="verdict"><span class="big ' + (allOk ? "ok" : "bad") + '">' + d.passed + "/" + d.total + " pass</span>" +
-        "<span>" + (allOk ? "Everything the stack needs is in place." : "Some checks failed — details below.") + "</span></div>";
-      html += '<div class="doctor-list checks-list">' + (d.checks || []).map((c) =>
-        '<div class="pf ' + (c.status === "PASS" ? "pass" : "fail") + '"><div class="ic">' + (c.status === "PASS" ? "✓" : "!") + "</div>" +
-        '<div><div class="what">' + esc(c.name) + '</div><div class="detail">' + esc(c.detail || "") + "</div></div>" +
-        '<div class="val">' + esc(c.status) + "</div></div>"
-      ).join("") + "</div>";
+      const allOk = d.failed === 0;
+      const okCount = (d.passed || 0) + (d.warned || 0);
+      let html = '<div class="verdict"><span class="big ' + (allOk ? "ok" : "bad") + '">' + okCount + "/" + d.total + " ok</span>" +
+        "<span>" + (allOk ? (d.warned ? "Ready (" + d.warned + " advisory)." : "Everything the stack needs is in place.") : "Some checks failed — details below.") + "</span></div>";
+      html += '<div class="doctor-list checks-list">' + (d.checks || []).map((c) => {
+        const cls = c.status === "PASS" ? "pass" : c.status === "WARN" ? "warn" : "fail";
+        const ic = c.status === "PASS" ? "✓" : c.status === "WARN" ? "!" : "✕";
+        return '<div class="pf ' + cls + '"><div class="ic">' + ic + "</div>" +
+          '<div><div class="what">' + esc(c.name) + '</div><div class="detail">' + esc(c.detail || "") + "</div></div>" +
+          '<div class="val">' + esc(c.status) + "</div></div>";
+      }).join("") + "</div>";
       out.innerHTML = html;
-      log("Health: <b>" + d.passed + "/" + d.total + " pass</b>", allOk ? "ok" : "err");
+      log("Health: <b>" + d.passed + "/" + d.total + " pass" + (d.warned ? ", " + d.warned + " warn" : "") + "</b>", allOk ? "ok" : "err");
     } catch (e) { out.innerHTML = ""; logError(e); }
   }
   async function doFit(){
@@ -1488,7 +1504,7 @@
 
   /* ---------- command palette ---------- */
   const ACTIONS = [
-    { label: "Start the stack", sub: selectedModel, keys: "start up run launch", run: () => doStart() },
+    { label: "Start the stack", sub: () => selectedModel, keys: "start up run launch", run: () => doStart() },
     { label: "Stop the stack", sub: "", keys: "stop down kill", run: () => doStop() },
     { label: "Add model folder", sub: "any .gguf on disk", keys: "model folder add browse gguf", run: () => openFolderPicker() },
     { label: "Next model", sub: "cycle dropdown", keys: "model next cycle switch", run: () => {
@@ -1496,7 +1512,7 @@
         const i = modelFiles.findIndex((m) => m.file === selectedModel);
         selectModel(modelFiles[(i + 1) % modelFiles.length].file, true);
       } },
-    { label: "Check health", sub: "11 checks", keys: "doctor health check", run: () => doDoctor() },
+    { label: "Check health", sub: "12 checks", keys: "doctor health check", run: () => doDoctor() },
     { label: "Check fit", sub: "will it fit", keys: "fit ram memory plan", run: () => doFit() },
     { label: "Free RAM", sub: "dry run first", keys: "free ram close apps memory", run: () => doRam() },
     { label: "Presenter mode", sub: "Esc to exit", keys: "presenter demo fullscreen present", run: () => openPresenter() },
@@ -1509,10 +1525,11 @@
     paletteShown = ACTIONS.filter((a) => !query || (a.label + " " + a.keys).toLowerCase().includes(query));
     paletteSel = Math.min(paletteSel, Math.max(0, paletteShown.length - 1));
     $("paletteItems").innerHTML = paletteShown.length
-      ? paletteShown.map((a, i) =>
-          '<button type="button" class="item' + (i === paletteSel ? " sel" : "") + '" data-i="' + i + '">' +
-          esc(a.label) + (a.sub ? '<span class="sub">' + esc(a.sub) + "</span>" : "") + "</button>"
-        ).join("")
+      ? paletteShown.map((a, i) => {
+          const sub = typeof a.sub === "function" ? a.sub() : a.sub;
+          return '<button type="button" class="item' + (i === paletteSel ? " sel" : "") + '" data-i="' + i + '">' +
+            esc(a.label) + (sub ? '<span class="sub">' + esc(sub) + "</span>" : "") + "</button>";
+        }).join("")
       : '<div class="none">No matching command.</div>';
   }
   function openPalette(){
@@ -1567,6 +1584,7 @@
     try { localStorage.setItem("tf-demo-safe", DEMO_SAFE ? "1" : "0"); } catch (_) {}
     if (DEMO_SAFE){
       forceSplit = true; renderForceSplit();
+      specOn = false; renderSpec();
       themeBeforeDemo = document.documentElement.getAttribute("data-theme") || "ink";
       setTheme("ink", false);
       const demo = modelFiles.find((m) => (m.file || "").includes("14B"));
@@ -1586,10 +1604,23 @@
     forceSplit = !forceSplit;
     try { localStorage.setItem("tf-force-split", forceSplit ? "1" : "0"); } catch (_) {}
     renderForceSplit();
+    renderPreflight();
     log(forceSplit ? "Force split on: phone takes layers even if the model fits the laptop."
                    : "Force split off: fitting models run laptop-only at native speed.", "act");
   });
   renderForceSplit();
+  function renderSpec(){
+    $("btnSpec").setAttribute("aria-pressed", String(specOn));
+    $("btnSpec").textContent = specOn ? "Guess model ✓" : "Guess model";
+  }
+  $("btnSpec").addEventListener("click", () => {
+    specOn = !specOn;
+    try { localStorage.setItem("tf-spec", specOn ? "1" : "0"); } catch (_) {}
+    renderSpec();
+    log(specOn ? "Guess model on: 0.5B draft guesses on the laptop GPU, big model verifies."
+               : "Guess model off.", "act");
+  });
+  renderSpec();
   try { if (localStorage.getItem("tf-demo-safe") === "1") applyDemoSafe(true, false); } catch (_) {}
 
   /* ---------- wire up + poll ---------- */
@@ -1613,13 +1644,12 @@
   setInterval(() => { if (!document.hidden) guarded("status", refreshStatus)(); }, 1500);
   setInterval(() => { if (document.hidden) guarded("status", refreshStatus)(); }, 10000);
   setInterval(() => { if (!document.hidden) guarded("metrics", refreshMetrics)(); }, 1000);
-  setInterval(() => { if (!document.hidden) guarded("devices", refreshDevices)(); }, 4000);
+  setInterval(() => { if (!document.hidden && !generating) guarded("devices", refreshDevices)(); }, 4000);
   // Doctor/fit are pre-start checks: stop polling them while the stack
-  // is up so they never compete with inference (audit). Model change
-  // and the tool buttons still refresh on demand.
-  setInterval(() => { if (currentStatus !== "up" && !generating) guarded("doctor", refreshDoctor)(); }, 20000);
-  setInterval(() => { if (currentStatus !== "up" && !generating) guarded("fit", refreshFit)(); }, 20000);
-  setInterval(() => { if (currentStatus !== "up") refreshModelList(); }, 30000);
+  // is up, generating, or tab is hidden so they never compete with inference.
+  setInterval(() => { if (!document.hidden && currentStatus !== "up" && !generating) guarded("doctor", refreshDoctor)(); }, 20000);
+  setInterval(() => { if (!document.hidden && currentStatus !== "up" && !generating) guarded("fit", refreshFit)(); }, 20000);
+  setInterval(() => { if (!document.hidden && currentStatus !== "up" && !generating) guarded("models", refreshModelList)(); }, 30000);
 
   /* ============================================================
      Effect modules (React Bits-inspired, vanilla, offline-safe).
@@ -1824,10 +1854,13 @@
         ctx.fillText(label, cx, cy + R + 30);
       }
       const BLUE = "91,141,239", ORANGE = "255,77,0", LIME = "163,230,53", GREY = "140,138,128";
-      let lastSpawn = 0;
+      let lastSpawn = 0, lastDraw = 0;
       function frame(ts){
         requestAnimationFrame(frame);
         if (!visible || document.hidden || !W || DEMO_SAFE) return;
+        if (document.querySelector(".overlay.open")) return;
+        if (ts - lastDraw < 33) return;  // 30fps cap matches ambient backdrop
+        lastDraw = ts;
         tiltX += (targetTiltX - tiltX) * 0.045;
         tiltY += (targetTiltY - tiltY) * 0.045;
         ctx.clearRect(0, 0, W, H);

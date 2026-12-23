@@ -8,10 +8,11 @@
 # TF-API-000 shape for unexpected errors, doctor/fit/devices caches,
 # job cleared on stop, plus /api/models, /api/preflight, /api/runs,
 # /api/reset.
-import argparse
+import contextlib
 import json
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Literal
@@ -26,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config_loader import load_config
 from mock.mock_devices import get_mock_devices
-from orchestrator.cli import do_doctor, do_down, do_status, resolve_model
+from orchestrator.cli import do_doctor, do_status, resolve_model
 from orchestrator.errors import TFError
 from contracts.models import DeviceStatus
 from planner.device_probe import probe_laptop, probe_phone
@@ -49,9 +50,9 @@ def _prewarm_gguf_cache():
 
     def _warm():
         try:
+            from orchestrator import model_registry
             from planner.gguf_reader import read_gguf_info
-            models_dir = REPO_ROOT / _config()["paths"]["models_dir"]
-            for f in sorted(models_dir.glob("*.gguf")) if models_dir.is_dir() else []:
+            for f in call_quiet(model_registry.all_model_files, _config()):
                 try:
                     read_gguf_info(str(f))
                 except Exception:
@@ -63,13 +64,35 @@ def _prewarm_gguf_cache():
 
 
 _prewarm_gguf_cache()
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    try:
+        yield
+    finally:
+        chat.close_client()
+        telemetry.close_client()
+
+
 app = FastAPI(title="TetherFlow", version=VERSION,
-              docs_url=None, redoc_url=None, openapi_url=None)
+              docs_url=None, redoc_url=None, openapi_url=None,
+              lifespan=_lifespan)
 # Bind is 127.0.0.1 by launch command; this stops Host-header tricks
 # and (with the Origin check below) cross-origin form posts from any
 # website the presenter has open (audit I2).
 app.add_middleware(TrustedHostMiddleware,
                    allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+
+
+MAX_BODY_BYTES = 512 * 1024
+
+
+def _backend_port():
+    try:
+        return int((_config().get("ports") or {}).get("backend", 8000))
+    except Exception:
+        return 8000
 
 
 @app.middleware("http")
@@ -82,23 +105,35 @@ async def _origin_guard(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin:
             from urllib.parse import urlparse
+            port = _backend_port()
             parsed = urlparse(origin)
             ok = (parsed.scheme == "http"
                   and parsed.hostname in ("127.0.0.1", "localhost")
-                  and parsed.port in (None, 8000))
+                  and parsed.port in (None, port))
             if not ok:
                 return JSONResponse(status_code=403, content={
                     "error": "TF-API-006",
                     "message": "cross-origin request refused.",
-                    "fix": "use the TetherFlow dashboard on 127.0.0.1:8000.",
+                    "fix": "use the TetherFlow dashboard on 127.0.0.1:" + str(port) + ".",
                 })
-        # Body size cap: a 500MB JSON body must not spike RAM on a
-        # RAM-starved demo laptop (audit2).
+        # Body size cap: enforce on both Content-Length and chunked bodies so
+        # a huge POST never spikes RAM on a memory-constrained demo laptop.
         length = request.headers.get("content-length")
-        if length and length.isdigit() and int(length) > 512 * 1024:
+        if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
             return JSONResponse(status_code=413, content={
                 "error": "TF-API-009", "message": "request body too large.",
                 "fix": "keep chat history and prompts reasonable."})
+        if not (length and length.isdigit()):
+            chunks = []
+            seen = 0
+            async for chunk in request.stream():
+                seen += len(chunk)
+                if seen > MAX_BODY_BYTES:
+                    return JSONResponse(status_code=413, content={
+                        "error": "TF-API-009", "message": "request body too large.",
+                        "fix": "keep chat history and prompts reasonable."})
+                chunks.append(chunk)
+            request._body = b"".join(chunks)
     return await call_next(request)
 
 
@@ -129,21 +164,26 @@ async def _unexpected(request: Request, exc: Exception):
 
 
 _config_cache = {"mtime": None, "value": None}
+_config_lock = threading.Lock()
 
 
 def _config():
     # Re-parsing+validating toml per call (per model in a loop) was
     # pure waste; cache by mtime (audit2).
-    try:
-        mtime = CONFIG_PATH.stat().st_mtime
-    except OSError:
-        mtime = None
-    if _config_cache["value"] is not None and _config_cache["mtime"] == mtime:
-        return _config_cache["value"]
-    value = load_config(str(CONFIG_PATH))
-    _config_cache["mtime"] = mtime
-    _config_cache["value"] = value
-    return value
+    with _config_lock:
+        try:
+            mtime = CONFIG_PATH.stat().st_mtime
+        except OSError:
+            mtime = None
+        if _config_cache["value"] is not None and _config_cache["mtime"] == mtime:
+            return _config_cache["value"]
+        try:
+            value = load_config(str(CONFIG_PATH))
+        except (ValueError, FileNotFoundError) as e:
+            raise _plain_to_tferror(e)
+        _config_cache["mtime"] = mtime
+        _config_cache["value"] = value
+        return value
 
 
 def _default_ctx():
@@ -158,6 +198,8 @@ def _tf_error_response(e):
     code = e.code or "TF-API-000"
     if code in ("TF-API-001", "TF-API-005"):
         status = 503
+    elif code in ("TF-API-002", "TF-API-008", "TF-ORCH-015", "TF-ORCH-017"):
+        status = 409
     elif code == "TF-PLAN-001":
         status = 404
     elif code in ("TF-PLAN-003", "TF-CONFIG-004"):
@@ -176,6 +218,7 @@ class StartRequest(BaseModel):
     model: str = Field(default="3B", pattern=MODEL_PATTERN)
     cpu_only: bool = False
     force_split: bool = False
+    spec: bool = False
     tensor_split: str | None = Field(
         default=None, max_length=16, pattern=r"^\d+(\.\d+)?,\d+(\.\d+)?$")
 
@@ -236,31 +279,37 @@ def _fit_plan(model_name, ctx):
 # (~2.2s) must not re-run on every poll (audit speed table).
 _caches = {}
 _cache_locks = {}
-_cache_locks_guard = __import__("threading").Lock()
+_cache_locks_guard = threading.Lock()
+_cache_gen = 0
 
 
 def _cached(key, ttl, fn):
     # Single-flight per key: at TTL expiry N tabs used to each run
-    # doctor/fit/devices concurrently (audit2). TTLs are >= the
-    # dashboard poll intervals so caches actually cache.
+    # doctor/fit/devices concurrently (audit2). Generation counter prevents
+    # an in-flight refresh from repopulating caches after _clear_caches().
     now = time.time()
     hit = _caches.get(key)
     if hit and (now - hit[0]) < ttl:
         return hit[1]
     with _cache_locks_guard:
-        lock = _cache_locks.setdefault(key, __import__("threading").Lock())
+        lock = _cache_locks.setdefault(key, threading.Lock())
     with lock:
+        gen_before = _cache_gen
         now = time.time()
         hit = _caches.get(key)
         if hit and (now - hit[0]) < ttl:
             return hit[1]
         value = fn()
-        _caches[key] = (now, value)
+        if gen_before == _cache_gen:
+            _caches[key] = (time.time(), value)
         return value
 
 
 def _clear_caches():
-    _caches.clear()
+    global _cache_gen
+    with _cache_locks_guard:
+        _cache_gen += 1
+        _caches.clear()
     _status_cache["value"] = None
     _status_cache["fetched_at"] = 0.0
 
@@ -273,23 +322,47 @@ def health():
 
 STATUS_CACHE_TTL_S = 2.0
 _status_cache = {"value": None, "fetched_at": 0.0}
+_status_lock = threading.Lock()
 
 
 @app.get("/api/status")
 def api_status():
     now = time.time()
+    job = jobs.get_job()
+    job_starting = bool(job and job.get("status") == "starting")
     cached = _status_cache["value"]
-    if cached is not None and (now - _status_cache["fetched_at"]) < STATUS_CACHE_TTL_S:
+    # Never serve cached starting/down while a start job is running or just transitioned.
+    stale_starting = (cached is not None and cached.get("status") == "starting")
+    stale_down_during_start = (job_starting and cached is not None and cached.get("status") == "down")
+    if (cached is not None and not stale_starting and not stale_down_during_start
+            and (now - _status_cache["fetched_at"]) < STATUS_CACHE_TTL_S):
         st = dict(cached)
-    else:
-        try:
-            st = call_quiet(do_status, None)
-        except TFError as e:
-            status, body = _tf_error_response(e)
-            return JSONResponse(status_code=status, content=body)
-        _status_cache["value"] = dict(st)
-        _status_cache["fetched_at"] = now
-    st["job"] = jobs.get_job()
+        st["job"] = job
+        return st
+    # During active token generation, avoid spawning adb subprocesses over the
+    # USB link carrying RPC activations; reuse cached phone status fields.
+    if chat.is_generating() and cached and cached.get("status") == "up":
+        st = dict(cached)
+        st["job"] = job
+        return st
+    with _status_lock:
+        now = time.time()
+        cached = _status_cache["value"]
+        stale_starting = (cached is not None and cached.get("status") == "starting")
+        stale_down_during_start = (job_starting and cached is not None and cached.get("status") == "down")
+        if (cached is not None and not stale_starting and not stale_down_during_start
+                and (now - _status_cache["fetched_at"]) < STATUS_CACHE_TTL_S):
+            st = dict(cached)
+        else:
+            try:
+                st = call_quiet(do_status, None)
+            except TFError as e:
+                status, body = _tf_error_response(e)
+                return JSONResponse(status_code=status, content=body)
+            if st.get("status") != "starting" and not (job_starting and st.get("status") == "down"):
+                _status_cache["value"] = dict(st)
+                _status_cache["fetched_at"] = time.time()
+    st["job"] = job
     return st
 
 
@@ -341,50 +414,31 @@ def api_fit(model: str = "3B", ctx: int | None = None):
 @app.post("/api/start", status_code=202)
 def api_start(req: StartRequest):
     job, err = jobs.start_job(req.model, req.cpu_only, req.tensor_split,
-                              force_split=req.force_split)
+                              force_split=req.force_split, spec=req.spec,
+                              on_start=_clear_caches, on_done=_clear_caches)
     if err:
         return JSONResponse(status_code=409, content=err)
-    _clear_caches()
     return {"status": "starting", "job_id": job["job_id"], "model": job["model"]}
 
 
 @app.post("/api/stop")
 def api_stop():
-    job = jobs.get_job()
-    if job and job.get("status") == "starting":
-        return JSONResponse(status_code=409, content={
-            "error": "TF-API-002",
-            "message": "A start is in progress. Wait for it to finish, then press Stop.",
-            "fix": "If the start is stuck, run: python tetherflow.py down --force",
-        })
     try:
-        result = call_quiet(do_down, argparse.Namespace(force=False))
+        return jobs.stop_or_reset(force=False, on_done=_clear_caches)
     except TFError as e:
         status, body = _tf_error_response(e)
         return JSONResponse(status_code=status, content=body)
-    jobs.clear_job()
-    _clear_caches()
-    return result
 
 
 @app.post("/api/reset")
 def api_reset():
     """One-click demo recovery between judge groups: stop whatever is
-    running (errors ignored), clear job + caches."""
-    job = jobs.get_job()
-    if job and job.get("status") == "starting":
-        # Reset-during-start used to corrupt job + stack state.
-        return JSONResponse(status_code=409, content={
-            "error": "TF-API-002",
-            "message": "A start is in progress. Wait for it to finish, then reset.",
-            "fix": "If the start is stuck, run: python tetherflow.py down --force"})
+    running (non-lock errors ignored), clear job + caches."""
     try:
-        call_quiet(do_down, argparse.Namespace(force=True))
-    except Exception:
-        pass
-    jobs.clear_job()
-    _clear_caches()
-    return {"status": "reset"}
+        return jobs.stop_or_reset(force=True, on_done=_clear_caches)
+    except TFError as e:
+        status, body = _tf_error_response(e)
+        return JSONResponse(status_code=status, content=body)
 
 
 def _starting_guard():
@@ -421,11 +475,16 @@ def api_chat_stream(req: ChatRequest):
     if guard:
         return guard
     messages = [m.model_dump() for m in req.messages] if req.messages else None
+    try:
+        stream_it = chat.chat_stream(req.message, req.max_tokens,
+                                     req.temperature, messages=messages)
+    except TFError as e:
+        status, body = _tf_error_response(e)
+        return JSONResponse(status_code=status, content=body)
 
     def _sse():
         try:
-            for event in chat.chat_stream(req.message, req.max_tokens,
-                                          req.temperature, messages=messages):
+            for event in stream_it:
                 yield "data: " + json.dumps(event) + "\n\n"
         except TFError as e:
             _status, body = _tf_error_response(e)
@@ -434,13 +493,27 @@ def api_chat_stream(req: ChatRequest):
             yield "data: " + json.dumps({"error": {
                 "error": "TF-API-000", "message": "unexpected: " + str(e),
                 "fix": "paste the server log when reporting this."}}) + "\n\n"
+        finally:
+            try:
+                stream_it.close()
+            except Exception:
+                pass
 
     return StreamingResponse(_sse(), media_type="text/event-stream")
 
 
+@app.post("/api/chat/stop")
+def api_chat_stop():
+    """Force-close the active llama-server HTTP connection to abort generation."""
+    return {"stopped": chat.cancel_generation()}
+
+
 @app.post("/api/free-ram")
 def api_free_ram(req: FreeRamRequest):
-    return ram.free_ram(dry_run=req.dry_run)
+    result = ram.free_ram(dry_run=req.dry_run)
+    if not req.dry_run:
+        _clear_caches()
+    return result
 
 
 @app.get("/api/doctor")
@@ -459,16 +532,16 @@ def api_metrics():
 
 @app.get("/api/models")
 def api_models():
-    """Every GGUF in models/ + registered folders, size + fit (30s cache)."""
+    """Every GGUF in models/ + registered folders, size + fit (60s cache)."""
     def _list():
         from orchestrator import model_registry
         out = []
-        for f in model_registry.all_model_files(_config()):
+        for f in call_quiet(model_registry.all_model_files, _config()):
             entry = {"file": f.name, "folder": str(f.parent),
                      "size_gb": round(f.stat().st_size / 1024 ** 3, 2),
                      "size_bytes": f.stat().st_size}
             try:
-                plan = _cached(("fit", f.name, _default_ctx()), 60.0,
+                plan = _cached(("fit", f.name, _default_ctx()), 25.0,
                                lambda f=f: _fit_plan(f.name, _default_ctx()))
                 entry["fit"] = plan["fit"]
                 entry["reason"] = plan["reason"]

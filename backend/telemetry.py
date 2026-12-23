@@ -7,11 +7,9 @@ In mock mode (TETHERFLOW_MOCK=1) it returns the Module 1 mock numbers,
 so the backend is testable with no hardware.
 
 Known gaps in v1 (marked TODO below, not hidden):
-- Phone temp / battery are None (live probe not wired in yet; the
-  dashboard shows "--" for them, per ARCHITECTURE.md). The follow-up
-  wires in the planner's device probe (or a do_status extension).
-- time_to_first_token_ms is -1 (not yet measured on the telemetry path;
-  the contract allows -1 = "not yet produced").
+- Per-device `temp_c` inside `/api/metrics` is None (live phone temperature
+  + battery are served on `/api/devices` every 4s so telemetry never spawns
+  adb per second during generation).
 - link_latency_ms is None (USB round-trip not measured in v1).
 """
 
@@ -22,14 +20,61 @@ import time
 import urllib.request
 from pathlib import Path
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend._util import call_quiet, is_mock  # noqa: E402
-from orchestrator.cli import do_fit, do_status  # noqa: E402
+from orchestrator.cli import do_fit  # noqa: E402
 
 CACHE_TTL_S = 1.0
 _cache = {"value": None, "fetched_at": 0.0}
 _refresh_lock = threading.Lock()
+_ttft_lock = threading.Lock()
+_client_lock = threading.Lock()
+_http_client = None
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _get_client():
+    global _http_client
+    with _client_lock:
+        if _http_client is None or _http_client.is_closed:
+            _http_client = httpx.Client(trust_env=False)
+        return _http_client
+
+
+def close_client():
+    global _http_client
+    with _client_lock:
+        if _http_client is not None:
+            try:
+                _http_client.close()
+            except Exception:
+                pass
+            _http_client = None
+
+
+class _TelResp:
+    def __init__(self, status, body):
+        self.status = status
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+    def read(self):
+        return self._body
+
+
+def _urlopen_local(url, timeout=1):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(url, timeout=timeout)
+    r = _get_client().get(url, timeout=timeout)
+    return _TelResp(r.status_code, r.content)
 # Instant tok/s state (audit I5): previous cumulative sample per run.
 _prev_sample = {"run_id": None, "comp_tokens": None, "comp_seconds": None,
                 "rate": 0.0, "rate_at": 0.0}
@@ -40,34 +85,42 @@ _props_cache = {"run_id": None, "model_name": None}
 
 
 def record_ttft(ms):
-    _last_ttft["ms"] = int(ms)
-    _last_ttft["at"] = time.time()
+    with _ttft_lock:
+        _last_ttft["ms"] = int(ms)
+        _last_ttft["at"] = time.time()
 
 
 def _ttft_ms():
-    if _last_ttft["ms"] >= 0 and (time.time() - _last_ttft["at"]) < 600:
-        return _last_ttft["ms"]
-    return -1
+    with _ttft_lock:
+        if _last_ttft["ms"] >= 0 and (time.time() - _last_ttft["at"]) < 600:
+            return _last_ttft["ms"]
+        return -1
 
 
 def _read_run_assignments(run_dir):
     """Read the layer assignments for this run from run.json (written by
-    do_up, the source of truth for the run). Returns the assignments list,
-    or None if run.json is missing / unreadable / has no assignments."""
+    do_up, the source of truth for the run). Returns (assignments,
+    phone_proof_kb), or (None, 0) if run.json is missing / unreadable /
+    has no assignments. phone_proof_kb is the measured proof from `up`
+    (shell RSS or the agent's proof_delta_kb — already transport-aware
+    when written), so telemetry needs no live adb probe per refresh."""
     if not run_dir:
-        return None
+        return None, 0
     try:
         data = json.loads((Path(str(run_dir)) / "run.json").read_text(encoding="utf-8"))
     except Exception:
-        return None
+        return None, 0
     assignments = data.get("assignments") if isinstance(data, dict) else None
-    return assignments if isinstance(assignments, list) else None
+    if not isinstance(assignments, list):
+        return None, 0
+    proof_kb = data.get("phone_vm_rss_kb") or 0
+    return assignments, proof_kb if isinstance(proof_kb, (int, float)) else 0
 
 
 def _fetch_json(url, timeout=1):
     """GET a JSON endpoint, return the dict or None on any failure."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with _urlopen_local(url, timeout=timeout) as r:
             if r.status != 200:
                 return None
             return json.loads(r.read().decode("utf-8"))
@@ -78,7 +131,7 @@ def _fetch_json(url, timeout=1):
 def _fetch_text(url, timeout=1):
     """GET a text endpoint (Prometheus /metrics), return the text or None."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with _urlopen_local(url, timeout=timeout) as r:
             if r.status != 200:
                 return None
             return r.read().decode("utf-8")
@@ -236,8 +289,9 @@ def _refresh():
             # New run: previous rate/TTFT must not bleed across (#10).
             prev["rate"] = 0.0
             prev["rate_at"] = 0.0
-            _last_ttft["ms"] = -1
-            _last_ttft["at"] = 0.0
+            with _ttft_lock:
+                _last_ttft["ms"] = -1
+                _last_ttft["at"] = 0.0
         if (prev["run_id"] == run_id and prev["comp_tokens"] is not None
                 and comp_tokens > prev["comp_tokens"]):
             d_tokens = comp_tokens - prev["comp_tokens"]
@@ -262,7 +316,7 @@ def _refresh():
     # probe).
     per_device = []
     mode = "laptop_only"
-    assignments = _read_run_assignments(run_dir)
+    assignments, phone_proof_kb = _read_run_assignments(run_dir)
     if assignments is None:
         try:
             import argparse
@@ -271,10 +325,14 @@ def _refresh():
         except Exception:
             assignments = []
     for a in assignments:
+        ram_gb = round(float(a.get("est_ram_gb", 0)), 3)
+        if a.get("device") == "phone" and phone_proof_kb > 0:
+            # Measured proof beats the planner estimate for the phone.
+            ram_gb = round(phone_proof_kb / 1024 / 1024, 3)
         per_device.append({
             "device_id": a.get("device_id", a.get("device", "?")),
-            "ram_used_gb": round(float(a.get("est_ram_gb", 0)), 3),
-            "ram_peak_gb": round(float(a.get("est_ram_gb", 0)), 3),
+            "ram_used_gb": ram_gb,
+            "ram_peak_gb": ram_gb,
             "temp_c": None,  # TODO: live phone probe (see module docstring)
             "layer_count": int(a.get("layer_count", 0)),
         })
@@ -291,7 +349,7 @@ def _refresh():
         "total_tokens": total_tokens,
         "elapsed_ms": _elapsed_ms(status.get("started")),
         "link_latency_ms": None,  # TODO: measure the USB round-trip
-        "link_type": "adb",
+        "link_type": "none" if mode == "laptop_only" else "adb",
         "per_device": per_device,
         "status": "running",
         "error": None,
@@ -300,8 +358,7 @@ def _refresh():
 
 def get_metrics():
     """Return the cached Metrics dict if it is fresh (<1s old), else
-    refresh it. While paused (Module 7 benchmark) it returns the last
-    cached value instead of fetching. Never raises."""
+    refresh it. Never raises."""
     now = time.time()
     if _cache["value"] is not None and (now - _cache["fetched_at"]) < CACHE_TTL_S:
         return _cache["value"]
@@ -326,6 +383,6 @@ def get_metrics():
     finally:
         _refresh_lock.release()
     _cache["value"] = value
-    _cache["fetched_at"] = now
+    _cache["fetched_at"] = time.time()
     return value
 
